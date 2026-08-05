@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from collections import deque
+
+from .vouch import hash_jwt, is_burn_token, is_revocation_token, validate_vouch_token
+
+
+def _token_id(issuer: str, jti: str) -> str:
+    if not isinstance(issuer, str) or len(issuer) < 70:
+        raise ValueError("invalid issuer")
+    if not isinstance(jti, str) or len(jti) != 36:
+        raise ValueError("invalid jti")
+    return f"{issuer}/{jti}"
+
+
+def decode_token(raw_token: str) -> dict:
+    return {"token": raw_token, "decoded": validate_vouch_token(raw_token), "hash": hash_jwt(raw_token)}
+
+
+def _prepare_tclean(raw_tokens: list[str], trusted_issuers: dict[str, list[str]]) -> dict:
+    validated = []
+    seen_hashes = {}
+    burned = set()
+    found_trusted = False
+
+    for raw in raw_tokens:
+        try:
+            current = decode_token(raw)
+        except Exception:
+            continue
+        if current["decoded"]["iss"] in trusted_issuers:
+            found_trusted = True
+        tid = _token_id(current["decoded"]["iss"], current["decoded"]["jti"])
+        previous_hash = seen_hashes.get(tid)
+        if previous_hash == current["hash"]:
+            continue
+        if previous_hash is not None:
+            raise ValueError("Multiple tokens share the same issuer and jti")
+        seen_hashes[tid] = current["hash"]
+        validated.append(current)
+        if is_burn_token(current["decoded"]):
+            burned.add(current["decoded"]["iss"])
+
+    if not found_trusted:
+        raise ValueError("No Trusted Issuer tokens found in token set")
+
+    graph = {"by_iss_jti": {}, "by_subject": {}, "burned_identities": burned}
+    revocations = []
+
+    for token in validated:
+        decoded = token["decoded"]
+        burn = is_burn_token(decoded)
+        if decoded["iss"] in burned and not burn:
+            continue
+        if is_revocation_token(decoded):
+            revocations.append(token)
+            continue
+        graph["by_iss_jti"][_token_id(decoded["iss"], decoded["jti"])] = token
+        subject_iss = decoded.get("vch_iss") or decoded["iss"]
+        subject_id = _token_id(subject_iss, decoded["sub"])
+        if not burn and decoded["sub"] != decoded["jti"]:
+            graph["by_subject"].setdefault(subject_id, []).append(token)
+
+    for revoke in revocations:
+        r = revoke["decoded"]
+        target_id = _token_id(r["vch_iss"], r["sub"])
+        candidates = list(graph["by_subject"].get(target_id, []))
+        attest = graph["by_iss_jti"].get(target_id)
+        if attest:
+            candidates.append(attest)
+        if not candidates:
+            continue
+        remaining = []
+        for tok in candidates:
+            c = tok["decoded"]
+            if is_burn_token(c) or is_revocation_token(c):
+                continue
+            cid = _token_id(c["iss"], c["jti"])
+            revoked = False
+            if r["revokes"] == "all":
+                revoked = c["iss"] == r["iss"] and c["sub"] == r["sub"] and c["kind"] == "vch:vouch" and r["vch_iss"] == c.get("vch_iss") and r["vch_sum"] == c.get("vch_sum")
+            elif c["jti"] == r["revokes"] and c["iss"] == r["iss"] and c["sub"] == r["sub"]:
+                revoked = (c["kind"] == "vch:vouch" and r["vch_iss"] == c.get("vch_iss") and r["vch_sum"] == c.get("vch_sum")) or (c["kind"] == "vch:attest" and r["vch_iss"] == c["iss"] and r["vch_sum"] == tok["hash"])
+            if revoked:
+                graph["by_iss_jti"].pop(cid, None)
+            else:
+                remaining.append(tok)
+        graph["by_subject"][target_id] = remaining
+
+    return graph
+
+
+def _purpose_model(decoded: dict) -> dict:
+    if "purpose" not in decoded:
+        return {"mode": "any", "set": None}
+    raw = decoded["purpose"]
+    if isinstance(raw, str) and raw.strip() == "":
+        return {"mode": "empty", "set": set()}
+    return {"mode": "set", "set": set(raw.strip().split())}
+
+
+def _attenuate(child: dict, parent: dict) -> dict:
+    if parent["mode"] == "any":
+        return {"mode": child["mode"], "set": None if child["set"] is None else set(child["set"])}
+    if parent["mode"] == "empty":
+        return {"mode": "empty", "set": set()}
+    if child["mode"] == "any":
+        return {"mode": "set", "set": set(parent["set"])}
+    if child["mode"] == "empty":
+        return {"mode": "empty", "set": set()}
+    out = set(child["set"]).intersection(parent["set"])
+    return {"mode": "set", "set": out} if out else {"mode": "empty", "set": set()}
+
+
+def _visit_key(decoded: dict, model: dict) -> str:
+    if model["mode"] in {"any", "empty"}:
+        suffix = model["mode"].upper()
+    else:
+        suffix = ",".join(sorted(model["set"]))
+    return f'{decoded["iss"]}/{decoded["jti"]}|{suffix}'
+
+
+def _evaluate(graph: dict, start_token: dict, trusted_issuers: dict[str, list[str]], required_purposes: list[str] | None, options: dict) -> dict:
+    return_all = bool(options.get("return_all_valid_chains"))
+    max_depth = options.get("max_depth")
+    queue = deque([{"token": start_token, "purposes": _purpose_model(start_token["decoded"]), "chain": [start_token], "depth": 0}])
+    visited = set()
+    valid_chains = []
+
+    while queue:
+        frame = queue.popleft()
+        current = frame["token"]
+        decoded = current["decoded"]
+        if decoded["iss"] in graph["burned_identities"]:
+            continue
+
+        if decoded["iss"] in trusted_issuers:
+            allowed = set(trusted_issuers[decoded["iss"]])
+            if frame["purposes"]["mode"] == "any":
+                effective = set(allowed)
+            elif frame["purposes"]["mode"] == "set":
+                effective = set(frame["purposes"]["set"]).intersection(allowed)
+            else:
+                effective = set()
+            if effective and (not required_purposes or all(p in effective for p in required_purposes)):
+                chain = {"chain": list(frame["chain"]), "purposes": list(effective), "trustRoot": decoded["iss"]}
+                if return_all:
+                    valid_chains.append(chain)
+                else:
+                    return {"valid": True, "chains": [chain], "effectivePurposes": list(effective), "subjectToken": start_token, "trustRoot": decoded["iss"]}
+
+        if isinstance(max_depth, int) and frame["depth"] >= max_depth:
+            continue
+        for parent in graph["by_subject"].get(_token_id(decoded["iss"], decoded["jti"]), []):
+            pdecoded = parent["decoded"]
+            if pdecoded["kind"] != "vch:vouch":
+                continue
+            if pdecoded.get("vch_iss") != decoded["iss"] or pdecoded.get("sub") != decoded["jti"] or pdecoded.get("vch_sum") != current["hash"]:
+                continue
+            next_purposes = _attenuate(frame["purposes"], _purpose_model(pdecoded))
+            key = _visit_key(pdecoded, next_purposes)
+            if key in visited:
+                continue
+            visited.add(key)
+            queue.append({"token": parent, "purposes": next_purposes, "chain": frame["chain"] + [parent], "depth": frame["depth"] + 1})
+
+    if not valid_chains:
+        return {"valid": False, "chains": [], "effectivePurposes": []}
+    primary = valid_chains[0]
+    return {"valid": True, "chains": valid_chains, "effectivePurposes": list(primary["purposes"]), "subjectToken": start_token, "trustRoot": primary["trustRoot"]}
+
+
+def validate_trust_chain(tokens: list[str], start_token: str, trusted_issuers: dict[str, list[str]], purposes: list[str] | None = None, options: dict | None = None) -> dict:
+    token_set = list(tokens) if start_token in tokens else [*tokens, start_token]
+    try:
+        graph = _prepare_tclean(token_set, trusted_issuers)
+        decoded_start = decode_token(start_token)
+        found = graph["by_iss_jti"].get(_token_id(decoded_start["decoded"]["iss"], decoded_start["decoded"]["jti"]))
+        if not found or found["hash"] != decoded_start["hash"]:
+            return {"valid": False, "chains": [], "effectivePurposes": []}
+        return _evaluate(graph, found, trusted_issuers, purposes if isinstance(purposes, list) else None, options or {})
+    except Exception:
+        return {"valid": False, "chains": [], "effectivePurposes": []}
