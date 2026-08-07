@@ -385,9 +385,12 @@ result = validate_trust_chain(
 * `options["max_depth"]`: optional maximum number of vouch hops.
 * `options["return_all_valid_chains"]`: return every valid chain rather than
   stopping at the first match.
+* `options["strict"]`: raise `TrustChainValidationError` for invalid ancillary
+  token material. By default, invalid ancillary tokens are ignored and reported
+  in `validation_errors` when the remaining bundle can still establish trust.
 
 On success, the result includes `valid`, `subjectToken`, `trustRoot`, `chains`,
-and `effectivePurposes`. Each item in `chains` contains the ordered `chain`,
+`effectivePurposes`, and `validation_errors`. Each item in `chains` contains the ordered `chain`,
 the surviving `purposes`, and the `trustRoot` URN. On failure, `valid` is false
 and the chain list is empty.
 
@@ -480,7 +483,7 @@ verify_vouchsafe_token.py -E -p email-confirmation \
 Usage: verify_vouchsafe_token.py [-h] [-t TOKEN_FILE] [-T TOKEN]
                                  [-O {json,unix}] [-f FIELD] [-E]
                                  [-P PREFIX] [--trusted FILE]
-                                 [--trusted-issuer URN:purpose[,purpose...]]
+                                 [--trusted-issuer URN=purpose[,purpose...]]
                                  [-p PURPOSE]
 
   -t, --token-file FILE    File with one or more tokens (first is subject)
@@ -492,7 +495,7 @@ Usage: verify_vouchsafe_token.py [-h] [-t TOKEN_FILE] [-T TOKEN]
   -v, --verbose            Emit additional status output
   -p, --purpose PURPOSE    Required purpose (repeatable)
   --trusted FILE           Trusted issuers JSON or text file
-  --trusted-issuer VALUE   Inline URN:purpose[,purpose...] entry
+  --trusted-issuer VALUE   Inline URN=purpose[,purpose...] entry
 ```
 
 Trusted issuers JSON:
@@ -524,8 +527,8 @@ trust material.
 * `identity.vouch(subject_token, options=None)`: issue a vouch.
 * `identity.revoke(token, options=None)`: revoke an attestation or vouch.
 * `identity.verify(token)`: validate one Vouchsafe token.
-* `identity.to_dict()` / `identity.to_json()`: export `{"urn", "keypair"}` for
-  storage.
+* `identity.to_dict()`: export JSON-ready identity data for storage, including
+  `urn`, `keypair`, `publicKeyHash`, and `version`.
 
 ---
 

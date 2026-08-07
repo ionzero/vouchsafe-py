@@ -124,7 +124,7 @@ def _load_trusted(file_path: str | None, inline_pairs: list[str] | None) -> dict
                 add(parts[0], parts[1:])
 
     for pair in inline_pairs or []:
-        urn, sep, purpose_csv = pair.rpartition(":")
+        urn, sep, purpose_csv = pair.rpartition("=")
         if not sep:
             continue
         add(urn.strip(), [item.strip() for item in purpose_csv.split(",") if item.strip()])
@@ -287,7 +287,7 @@ def main_verify_token(argv: list[str] | None = None) -> int:
     parser.add_argument("-E", "--extended", action="store_true", help="Extended verification")
     parser.add_argument("-P", "--prefix", default="vs_", help="Prefix for unix output")
     parser.add_argument("--trusted", help="Trusted issuers/purposes file")
-    parser.add_argument("--trusted-issuer", action="append", default=[], help="Inline trusted issuer:purpose[,purpose2...]")
+    parser.add_argument("--trusted-issuer", action="append", default=[], help="Inline trusted issuer=purpose[,purpose2...]")
     parser.add_argument("-p", "--purpose", action="append", default=[], help="Purpose to evaluate")
     args = parser.parse_args(argv)
 

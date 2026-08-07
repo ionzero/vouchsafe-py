@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .crypto import private_key_matches_public_key
 from .urn import create_vouchsafe_identity, create_vouchsafe_identity_from_keypair, verify_urn_matches_key
+from .version import VOUCHSAFE_SPEC_VERSION
 from .vouch import create_attestation, create_vouch_token, revoke_vouch_token, validate_vouch_token
 
 
@@ -66,7 +67,9 @@ class Identity:
         return validate_vouch_token(token)
 
     def to_dict(self) -> dict:
-        return {"urn": self.urn, "keypair": self.keypair}
-
-    def to_json(self) -> dict:
-        return self.to_dict()
+        return {
+            "urn": self.urn,
+            "keypair": self.keypair,
+            "publicKeyHash": self.urn.rsplit(".", 1)[1],
+            "version": VOUCHSAFE_SPEC_VERSION,
+        }

@@ -4,6 +4,7 @@ import pytest
 
 from vouchsafe import (
     Identity,
+    TrustChainValidationError,
     create_attestation,
     create_burn_token,
     create_jwt,
@@ -35,6 +36,7 @@ def test_identity_create_from_keypair_and_round_trip():
 
     raw = create_vouchsafe_identity_from_keypair("alice", identity.keypair)
     assert raw["urn"] == identity.urn
+    assert identity.to_dict() == raw
 
 
 def test_identity_rejects_mismatched_keypair():
@@ -114,18 +116,67 @@ def test_trust_chain_rejects_issuer_jti_collision():
     root_vouch = root.vouch(vouched_token, {"purpose": purpose})
     trusted = {root.urn: [purpose]}
 
-    assert not validate_trust_chain(
-        [vouched_token, colliding_token, root_vouch],
-        colliding_token,
-        trusted,
+    with pytest.raises(TrustChainValidationError, match="same issuer and jti"):
+        validate_trust_chain([vouched_token, colliding_token, root_vouch], colliding_token, trusted, [purpose])
+    with pytest.raises(TrustChainValidationError, match="same issuer and jti"):
+        validate_trust_chain([colliding_token, vouched_token, root_vouch], colliding_token, trusted, [purpose])
+
+
+def test_trust_chain_ignores_invalid_ancillary_token_and_reports_it():
+    leaf = Identity.create("leaf")
+    root = Identity.create("root")
+    purpose = "msg-signing"
+    leaf_token = leaf.attest({"purpose": purpose})
+    root_vouch = root.vouch(leaf_token, {"purpose": purpose})
+
+    result = validate_trust_chain(
+        [leaf_token, "not-a-jwt", root_vouch],
+        leaf_token,
+        {root.urn: [purpose]},
         [purpose],
-    )["valid"]
-    assert not validate_trust_chain(
-        [colliding_token, vouched_token, root_vouch],
-        colliding_token,
-        trusted,
-        [purpose],
-    )["valid"]
+    )
+
+    assert result["valid"] is True
+    assert result["validation_errors"][0]["token"] == "not-a-jwt"
+    assert result["validation_errors"][0]["type"]
+
+
+def test_trust_chain_strict_mode_rejects_invalid_ancillary_token():
+    leaf = Identity.create("leaf")
+    root = Identity.create("root")
+    purpose = "msg-signing"
+    leaf_token = leaf.attest({"purpose": purpose})
+    root_vouch = root.vouch(leaf_token, {"purpose": purpose})
+
+    with pytest.raises(TrustChainValidationError) as raised:
+        validate_trust_chain(
+            [leaf_token, "not-a-jwt", root_vouch],
+            leaf_token,
+            {root.urn: [purpose]},
+            [purpose],
+            {"strict": True},
+        )
+
+    assert raised.value.token == "not-a-jwt"
+    assert raised.value.cause
+
+
+def test_trust_chain_rejects_malformed_start_token():
+    with pytest.raises(TrustChainValidationError) as raised:
+        validate_trust_chain([], "not-a-jwt", {}, [])
+
+    assert raised.value.token == "not-a-jwt"
+
+
+def test_trust_chain_deduplicates_identical_tokens():
+    root = Identity.create("root")
+    purpose = "msg-signing"
+    token = root.attest({"purpose": purpose})
+
+    result = validate_trust_chain([token, token], token, {root.urn: [purpose]}, [purpose])
+
+    assert result["valid"] is True
+    assert result["validation_errors"] == []
 
 
 def test_omitted_purpose_is_unconstrained_for_trusted_root():
@@ -162,7 +213,9 @@ def test_revocation_invalidates_chain():
     assert validate_trust_chain([leaf_token, root_vouch], leaf_token, trusted, [purpose])["valid"] is True
 
     revoke = root.revoke(root_vouch)
-    assert validate_trust_chain([leaf_token, root_vouch, revoke], leaf_token, trusted, [purpose])["valid"] is False
+    result = validate_trust_chain([leaf_token, root_vouch, revoke], leaf_token, trusted, [purpose])
+    assert result["valid"] is False
+    assert result["validation_errors"] == []
 
 
 def test_burn_invalidates_identity_in_evaluation_set():

@@ -4,7 +4,8 @@ import stat
 
 import pytest
 
-from vouchsafe.cli import main_create_identity, main_create_token, main_verify_token
+from vouchsafe import Identity
+from vouchsafe.cli import _load_trusted, main_create_identity, main_create_token, main_verify_token
 
 
 def test_create_identity_cli_outputs_json(tmp_path, capsys):
@@ -51,3 +52,11 @@ def test_create_and_verify_token_cli_round_trip(tmp_path, capsys):
     assert out["kind"] == "vch:attest"
     assert out["purpose"] == "msg-signing"
     assert out["email"] == "u@example.com"
+
+
+def test_load_trusted_accepts_colons_in_inline_purpose():
+    identity = Identity.create("issuer")
+
+    trusted = _load_trusted(None, [f"{identity.urn}=webhook:order_placed"])
+
+    assert trusted == {identity.urn: ["webhook:order_placed"]}

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from collections import deque
 
+from jwt.exceptions import PyJWTError
+
+from .exceptions import TrustChainValidationError
 from .vouch import hash_jwt, is_burn_token, is_revocation_token, validate_vouch_token
 
 
@@ -17,32 +20,35 @@ def decode_token(raw_token: str) -> dict:
     return {"token": raw_token, "decoded": validate_vouch_token(raw_token), "hash": hash_jwt(raw_token)}
 
 
-def _prepare_tclean(raw_tokens: list[str], trusted_issuers: dict[str, list[str]]) -> dict:
+def _validation_error(token: str, error: Exception) -> dict[str, str]:
+    return {"token": token, "error": str(error), "type": type(error).__name__}
+
+
+def _prepare_tclean(raw_tokens: list[str], *, strict: bool) -> tuple[dict, list[dict[str, str]]]:
     validated = []
     seen_hashes = {}
     burned = set()
-    found_trusted = False
+    validation_errors = []
 
     for raw in raw_tokens:
         try:
             current = decode_token(raw)
-        except Exception:
+        except (TypeError, ValueError, PyJWTError) as error:
+            if strict:
+                raise TrustChainValidationError(raw, error) from error
+            validation_errors.append(_validation_error(raw, error))
             continue
-        if current["decoded"]["iss"] in trusted_issuers:
-            found_trusted = True
         tid = _token_id(current["decoded"]["iss"], current["decoded"]["jti"])
         previous_hash = seen_hashes.get(tid)
         if previous_hash == current["hash"]:
             continue
         if previous_hash is not None:
-            raise ValueError("Multiple tokens share the same issuer and jti")
+            error = ValueError("Multiple tokens share the same issuer and jti")
+            raise TrustChainValidationError(raw, error) from error
         seen_hashes[tid] = current["hash"]
         validated.append(current)
         if is_burn_token(current["decoded"]):
             burned.add(current["decoded"]["iss"])
-
-    if not found_trusted:
-        raise ValueError("No Trusted Issuer tokens found in token set")
 
     graph = {"by_iss_jti": {}, "by_subject": {}, "burned_identities": burned}
     revocations = []
@@ -87,7 +93,7 @@ def _prepare_tclean(raw_tokens: list[str], trusted_issuers: dict[str, list[str]]
                 remaining.append(tok)
         graph["by_subject"][target_id] = remaining
 
-    return graph
+    return graph, validation_errors
 
 
 def _purpose_model(decoded: dict) -> dict:
@@ -120,7 +126,7 @@ def _visit_key(decoded: dict, model: dict) -> str:
     return f'{decoded["iss"]}/{decoded["jti"]}|{suffix}'
 
 
-def _evaluate(graph: dict, start_token: dict, trusted_issuers: dict[str, list[str]], required_purposes: list[str] | None, options: dict) -> dict:
+def _evaluate(graph: dict, start_token: dict, trusted_issuers: dict[str, list[str]], required_purposes: list[str] | None, options: dict, validation_errors: list[dict[str, str]]) -> dict:
     return_all = bool(options.get("return_all_valid_chains"))
     max_depth = options.get("max_depth")
     queue = deque([{"token": start_token, "purposes": _purpose_model(start_token["decoded"]), "chain": [start_token], "depth": 0}])
@@ -147,7 +153,7 @@ def _evaluate(graph: dict, start_token: dict, trusted_issuers: dict[str, list[st
                 if return_all:
                     valid_chains.append(chain)
                 else:
-                    return {"valid": True, "chains": [chain], "effectivePurposes": list(effective), "subjectToken": start_token, "trustRoot": decoded["iss"]}
+                    return {"valid": True, "chains": [chain], "effectivePurposes": list(effective), "subjectToken": start_token, "trustRoot": decoded["iss"], "validation_errors": validation_errors}
 
         if isinstance(max_depth, int) and frame["depth"] >= max_depth:
             continue
@@ -165,19 +171,47 @@ def _evaluate(graph: dict, start_token: dict, trusted_issuers: dict[str, list[st
             queue.append({"token": parent, "purposes": next_purposes, "chain": frame["chain"] + [parent], "depth": frame["depth"] + 1})
 
     if not valid_chains:
-        return {"valid": False, "chains": [], "effectivePurposes": []}
+        return {"valid": False, "chains": [], "effectivePurposes": [], "validation_errors": validation_errors}
     primary = valid_chains[0]
-    return {"valid": True, "chains": valid_chains, "effectivePurposes": list(primary["purposes"]), "subjectToken": start_token, "trustRoot": primary["trustRoot"]}
+    return {"valid": True, "chains": valid_chains, "effectivePurposes": list(primary["purposes"]), "subjectToken": start_token, "trustRoot": primary["trustRoot"], "validation_errors": validation_errors}
 
 
 def validate_trust_chain(tokens: list[str], start_token: str, trusted_issuers: dict[str, list[str]], purposes: list[str] | None = None, options: dict | None = None) -> dict:
-    token_set = list(tokens) if start_token in tokens else [*tokens, start_token]
+    """Evaluate whether a token bundle establishes trust for a subject token.
+
+    Invalid ancillary tokens are reported and ignored unless ``strict`` is set.
+    A malformed subject token or conflicting issuer/JTI pair raises
+    :class:`TrustChainValidationError` because evaluation is unsafe or impossible.
+    """
+    if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
+        raise TypeError("tokens must be a list of strings")
+    if not isinstance(start_token, str):
+        raise TypeError("start_token must be a string")
+    if not isinstance(trusted_issuers, dict) or not all(
+        isinstance(issuer, str) and isinstance(allowed, list) and all(isinstance(purpose, str) for purpose in allowed)
+        for issuer, allowed in trusted_issuers.items()
+    ):
+        raise TypeError("trusted_issuers must map strings to lists of strings")
+    if purposes is not None and (not isinstance(purposes, list) or not all(isinstance(purpose, str) for purpose in purposes)):
+        raise TypeError("purposes must be a list of strings or None")
+    if options is not None and not isinstance(options, dict):
+        raise TypeError("options must be a dictionary or None")
+    options = dict(options or {})
+    if "strict" in options and not isinstance(options["strict"], bool):
+        raise TypeError("options.strict must be a boolean")
+    if "return_all_valid_chains" in options and not isinstance(options["return_all_valid_chains"], bool):
+        raise TypeError("options.return_all_valid_chains must be a boolean")
+    if "max_depth" in options and (isinstance(options["max_depth"], bool) or not isinstance(options["max_depth"], int) or options["max_depth"] < 0):
+        raise ValueError("options.max_depth must be a non-negative integer")
+
     try:
-        graph = _prepare_tclean(token_set, trusted_issuers)
         decoded_start = decode_token(start_token)
-        found = graph["by_iss_jti"].get(_token_id(decoded_start["decoded"]["iss"], decoded_start["decoded"]["jti"]))
-        if not found or found["hash"] != decoded_start["hash"]:
-            return {"valid": False, "chains": [], "effectivePurposes": []}
-        return _evaluate(graph, found, trusted_issuers, purposes if isinstance(purposes, list) else None, options or {})
-    except Exception:
-        return {"valid": False, "chains": [], "effectivePurposes": []}
+    except (TypeError, ValueError, PyJWTError) as error:
+        raise TrustChainValidationError(start_token, error) from error
+
+    token_set = list(tokens) if start_token in tokens else [*tokens, start_token]
+    graph, validation_errors = _prepare_tclean(token_set, strict=options.get("strict", False))
+    found = graph["by_iss_jti"].get(_token_id(decoded_start["decoded"]["iss"], decoded_start["decoded"]["jti"]))
+    if not found or found["hash"] != decoded_start["hash"]:
+        return {"valid": False, "chains": [], "effectivePurposes": [], "validation_errors": validation_errors}
+    return _evaluate(graph, found, trusted_issuers, purposes, options, validation_errors)

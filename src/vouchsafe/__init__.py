@@ -1,4 +1,5 @@
 from .identity import Identity
+from .exceptions import TrustChainValidationError
 from .jwt import create_jwt, decode_jwt, get_app_claims, verify_jwt
 from .legacy import verify_trust_chain
 from .trustchain import decode_token, validate_trust_chain
@@ -20,6 +21,7 @@ from .vouch import (
 __all__ = [
     "VOUCHSAFE_SPEC_VERSION",
     "Identity",
+    "TrustChainValidationError",
     "create_vouchsafe_identity",
     "create_vouchsafe_identity_from_keypair",
     "verify_urn_matches_key",
