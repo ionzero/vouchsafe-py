@@ -27,8 +27,8 @@ can vouch for Bob's claim, someone who trusts Alice can transitively trust
 Bob through her, and any statement in the chain can later be revoked. That
 turns Vouchsafe from "a JWT that verifies itself" into a small, portable
 trust and authorization system: offline credentials, delegated permissions,
-multi-party attestations, expressed entirely as data, with nothing to run
-to evaluate it.
+multi-party attestations, expressed entirely as data, with no contact with
+a server or service required to evaluate it.
 
 This package implements Vouchsafe for Python.
 

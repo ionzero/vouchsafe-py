@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vouchsafe"
-version = "0.9.0"
-description = "Self-verifying identity and offline trust verification for Vouchsafe tokens."
+version = "1.0.0"
+description = "Vouchsafe - Self-verifying identity and offline trust verification"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "BSD-3-Clause" }
 authors = [
-  { name = "Ionzero" }
+  { name = "jk0ne", email="jayk@ionzero.com" }
 ]
 keywords = [ "vouchsafe", "identity", "trust", "jwt", "jsonwebtoken", "verification", "security", "vouchsafe", "decentralized", "decentralization", "authentication", "authorization", "webhooks", "webhook", "zi-cg", "zero-infrastructure", "capability-graph", "offline", "offline-first", "zicg", "ed25519", "attestation", "delegation", "revocation", "pki", "self-sovereign", "capabilities", "web-of-trust"]
 
@@ -37,3 +37,8 @@ vouchsafe = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.urls]
+Homepage = "https://getvouchsafe.org/"
+Repository = "https://github.com/ionzero/vouchsafe-py"
+Specification = "https://github.com/ionzero/vouchsafe"
