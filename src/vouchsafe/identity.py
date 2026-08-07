@@ -7,6 +7,7 @@ from .vouch import create_attestation, create_vouch_token, revoke_vouch_token, v
 
 
 def _normalize_purpose(value):
+    """Normalize a purpose claim into the JWT wire format."""
     if not value:
         return None
     if isinstance(value, list):
@@ -15,7 +16,22 @@ def _normalize_purpose(value):
 
 
 class Identity:
+    """Convenience wrapper around a Vouchsafe identity document.
+
+    The class keeps identity data in the same structure used by the JSON API
+    while exposing helpers for common token operations.
+    """
+
     def __init__(self, init: dict):
+        """Initialize an identity from validated key material.
+
+        Args:
+            init: Identity dictionary with `urn` and `keypair` fields.
+
+        Raises:
+            TypeError: If `init` is not a dictionary.
+            ValueError: If the identity structure or keypair is invalid.
+        """
         if not isinstance(init, dict):
             raise TypeError("Identity expects {'urn', 'keypair'}")
         if (
@@ -27,16 +43,38 @@ class Identity:
             raise ValueError("Identity requires a valid {'urn', 'keypair': {'publicKey', 'privateKey'}}")
         if not private_key_matches_public_key(init["keypair"]["publicKey"], init["keypair"]["privateKey"]):
             raise ValueError("Identity private key does not match public key")
+        # Store the original JSON-compatible structure so library consumers can
+        # round-trip identities without extra serialization logic.
         self.urn = init["urn"]
         self.keypair = init["keypair"]
 
     @classmethod
     def create(cls, label: str) -> "Identity":
+        """Create a new identity with a generated keypair.
+
+        Args:
+            label: Human-readable identity label.
+
+        Returns:
+            A new `Identity` instance.
+        """
         data = create_vouchsafe_identity(label)
         return cls({"urn": data["urn"], "keypair": data["keypair"]})
 
     @classmethod
     def from_data(cls, init: dict, *, verify: bool = True) -> "Identity":
+        """Build an identity from an existing data dictionary.
+
+        Args:
+            init: Identity dictionary with `urn` and `keypair` fields.
+            verify: When True, confirm the URN matches the public key.
+
+        Returns:
+            An `Identity` instance.
+
+        Raises:
+            ValueError: If the structure is invalid or URN verification fails.
+        """
         if not isinstance(init, dict) or not init.get("urn") or not isinstance(init.get("keypair"), dict):
             raise ValueError("Identity.from_data requires {'urn', 'keypair'}")
         if verify and not verify_urn_matches_key(init["urn"], init["keypair"]["publicKey"]):
@@ -45,28 +83,78 @@ class Identity:
 
     @classmethod
     def from_keypair(cls, label: str, keypair: dict) -> "Identity":
+        """Build an identity from an existing keypair.
+
+        Args:
+            label: Human-readable identity label.
+            keypair: Dictionary containing `publicKey` and `privateKey`.
+
+        Returns:
+            An `Identity` instance.
+        """
         data = create_vouchsafe_identity_from_keypair(label, keypair)
         return cls({"urn": data["urn"], "keypair": data["keypair"]})
 
     def attest(self, claims: dict | None = None) -> str:
+        """Create an attestation token issued by this identity.
+
+        Args:
+            claims: Optional additional JWT claims.
+
+        Returns:
+            Signed Vouchsafe attestation token.
+        """
         data = dict(claims or {})
         if "purpose" in data:
+            # JWT payloads carry purpose as a space-delimited string even if the
+            # caller supplied a Python list.
             data["purpose"] = _normalize_purpose(data["purpose"])
         return create_attestation(self.urn, self.keypair, data)
 
     def vouch(self, subject_token: str, options: dict | None = None) -> str:
+        """Create a vouch token that delegates trust to a subject token.
+
+        Args:
+            subject_token: Token being vouched for.
+            options: Optional additional JWT claims.
+
+        Returns:
+            Signed Vouchsafe vouch token.
+        """
         data = dict(options or {})
         if "purpose" in data:
             data["purpose"] = _normalize_purpose(data["purpose"])
         return create_vouch_token(subject_token, self.urn, self.keypair, data)
 
     def revoke(self, token: str, options: dict | None = None) -> str:
+        """Create a revocation token for an attestation or vouch token.
+
+        Args:
+            token: Token to revoke.
+            options: Optional additional revocation claims.
+
+        Returns:
+            Signed Vouchsafe revocation token.
+        """
         return revoke_vouch_token(token, self.keypair, options or {})
 
     def verify(self, token: str) -> dict:
+        """Validate a Vouchsafe token.
+
+        Args:
+            token: Token to validate.
+
+        Returns:
+            Decoded token payload.
+        """
         return validate_vouch_token(token)
 
     def to_dict(self) -> dict:
+        """Serialize the identity into the public JSON structure.
+
+        Returns:
+            A JSON-serializable identity dictionary.
+        """
         return {
             "urn": self.urn,
             "keypair": self.keypair,

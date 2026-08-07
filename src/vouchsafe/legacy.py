@@ -4,7 +4,19 @@ from .trustchain import validate_trust_chain
 
 
 def verify_trust_chain(subject_token: str, trusted_issuers: dict, options: dict | None = None) -> dict:
+    """Backward-compatible wrapper around the newer trust-chain validator.
+
+    Args:
+        subject_token: Token to evaluate.
+        trusted_issuers: Trusted roots mapped to allowed purposes.
+        options: Legacy evaluation options and supporting tokens.
+
+    Returns:
+        Result in the older response shape expected by legacy callers.
+    """
     options = dict(options or {})
+    # Preserve the older return shape while delegating all actual trust-chain
+    # logic to the newer validator.
     tokens = [subject_token, *list(options.get("tokens") or [])]
     eval_options = {}
     if isinstance(options.get("max_depth"), int):

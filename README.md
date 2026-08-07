@@ -1,26 +1,15 @@
 # Vouchsafe
 
-[Vouchsafe](https://getvouchsafe.org/) is **portable, self-verifying identity
-and authorization in a single token.**
+[Vouchsafe](https://getvouchsafe.org/) is a JWT that proves who sent it,
+without key distribution, registries, or a callback to an identity provider.
 
-A Vouchsafe token is a **self-authenticating statement**. Whoever created the
-token proves who they are inside the token itself. If you can verify it, you
-already know who made the statement and what they were allowed to say, without
-looking anything up or calling back to an authority.
-
-It uses the familiar JWT format, but its semantics are different. Vouchsafe
-tokens represent portable trust statements, not session artifacts. A token
-cryptographically binds together:
-
-* a self-validating issuer URN;
-* the issuer's embedded public key;
-* a signature over the identity, key, and claims; and
-* optional delegation, revocation, or identity-burn statements.
-
-Because identity, proof, and authorization travel together, verification needs
-no shared secrets, registry, key server, OIDC handshake, API call, or network
-dependency. Trust configuration remains explicit and local: you declare which
-issuer URNs you trust and for which purposes.
+A normal JWT proves the claims weren't tampered with, but you still need a
+separate, pre-shared way to know *whose* key signed it — an API key, a shared
+secret, an OIDC handshake, something. A Vouchsafe token carries that proof
+**inside itself**: the issuer's identity, their public key, and the signature
+are all bound together in one package. If a Vouchsafe token validates, you
+already know exactly who issued it, and that nothing has changed, with no
+lookups and no infrastructure.
 
 ```python
 trusted_issuers = {
@@ -28,20 +17,18 @@ trusted_issuers = {
 }
 ```
 
-Vouchsafe provides composable authorization primitives:
+Trust is configured locally and explicitly: you declare who you trust and
+for what, instead of provisioning API keys or registering callback endpoints.
 
-* **attestations** for signed statements of fact;
-* **vouches** for delegation and trust propagation;
-* **revocations** for formally withdrawing an earlier statement; and
-* **multi-hop trust chains** with purpose attenuation.
-
-These primitives express real trust relationships directly in data rather than
-implicitly in application infrastructure. They work for webhooks, API-client
-authentication, delegated permissions, secure offline messages, and any other
-workflow where an application must establish who made a statement and what they
-are authorized to do. A common pattern is to let users generate their own keys,
-share a URN with a service, and receive explicit trust for narrow purposes
-instead of receiving an API key.
+That alone covers most "is this JWT really from who it claims to be from"
+use cases. But identity-proof is really just the foundation. Vouchsafe tokens
+can also **vouch for each other**, forming chains of delegated trust: Alice
+can vouch for Bob's claim, someone who trusts Alice can transitively trust
+Bob through her, and any statement in the chain can later be revoked. That
+turns Vouchsafe from "a JWT that verifies itself" into a small, portable
+trust and authorization system: offline credentials, delegated permissions,
+multi-party attestations, expressed entirely as data, with nothing to run
+to evaluate it.
 
 This package implements Vouchsafe for Python.
 
@@ -387,12 +374,16 @@ result = validate_trust_chain(
   stopping at the first match.
 * `options["strict"]`: raise `TrustChainValidationError` for invalid ancillary
   token material. By default, invalid ancillary tokens are ignored and reported
-  in `validation_errors` when the remaining bundle can still establish trust.
+  in `validation_errors`.
 
 On success, the result includes `valid`, `subjectToken`, `trustRoot`, `chains`,
 `effectivePurposes`, and `validation_errors`. Each item in `chains` contains the ordered `chain`,
 the surviving `purposes`, and the `trustRoot` URN. On failure, `valid` is false
 and the chain list is empty.
+
+`validate_trust_chain` raises `TrustChainValidationError` when the subject token
+itself cannot be evaluated safely, or when the token bundle contains conflicting
+tokens with the same issuer and JTI.
 
 The evaluator cleans the graph before traversal: it decodes and validates
 tokens, deduplicates them, processes revocations and burns, and only then
@@ -420,6 +411,10 @@ create_vouchsafe_id.py --label alice -o alice.json
 The resulting JSON contains the identity URN, base64-encoded Ed25519 keypair,
 public-key hash, and specification version. Use `--separate` to write a `.urn`,
 `.public.pem`, and `.private.pem` file instead.
+
+`--existing` reuses the keypair from an existing identity JSON file and derives a
+new identity document for the label you provide. The command refuses to
+overwrite the original identity file in place.
 
 ```text
 Usage: create_vouchsafe_id.py [-h] -l LABEL [-s] [-q] [-e EXISTING] [-o OUTPUT]
@@ -508,8 +503,8 @@ Trusted issuers JSON:
 ```
 
 The text form has one `URN purpose1 purpose2` entry per line. Token files may
-contain one token per line; the first is the subject and the rest are additional
-trust material.
+contain one token per line, or a single whitespace-delimited line. In either
+case, the first token is the subject and the rest are additional trust material.
 
 ---
 
@@ -585,11 +580,100 @@ Use these building blocks when the `Identity` facade is not the right fit.
 
 ---
 
+## Interoperability Test Corpus
+
+The repository includes helper scripts under `tests/helpers/` for cross-language
+interoperability testing. They are used to prove two directions:
+
+* Python can generate Vouchsafe identities and tokens that another
+  implementation, such as JavaScript, validates correctly.
+* Python can validate a corpus generated by another implementation, as long as
+  that corpus follows the same manifest format.
+
+The corpus is file-based so it can move cleanly between repositories and CI
+jobs. A generated corpus contains:
+
+* `manifest.json`: the test plan and expected outcomes;
+* `identities/`: exported identity JSON files;
+* `tokens/`: individual attestation, vouch, revocation, burn, and negative-test
+  JWTs;
+* `bundles/`: newline-delimited token sets for trust-chain tests; and
+* `trusted/`: trusted-issuer policy JSON files.
+
+### Generate a Python-produced corpus
+
+```bash
+python3 tests/helpers/generate_interop_assets.py
+```
+
+The script prints the output directory path. Pass a directory argument to choose
+where the corpus is written:
+
+```bash
+python3 tests/helpers/generate_interop_assets.py /tmp/vouchsafe-interop-py
+```
+
+The current Python corpus includes cases for:
+
+* identity round-tripping;
+* valid attestation and vouch verification;
+* valid multi-hop trust chains;
+* rejection after revocation;
+* rejection after an identity burn;
+* rejection of a tampered `vch_sum`;
+* purpose attenuation across delegated vouches;
+* rejection of purpose expansion;
+* rejection of malformed revocation tokens; and
+* rejection of non-Vouchsafe external JWT subjects.
+
+The generated `manifest.json` includes a `producer` field. Python writes
+`"producer": "py"`. Another implementation can write its own producer label and
+reuse the same asset layout.
+
+### Validate a corpus with Python
+
+```bash
+python3 tests/helpers/validate_interop_assets.py /tmp/vouchsafe-interop-py
+```
+
+The validator reads `manifest.json`, resolves the referenced assets, and runs
+the appropriate Python library checks for each case type. By default it prints a
+JSON summary and exits non-zero if any case fails.
+
+Optional flags:
+
+* `--tap`: continue through all cases and emit TAP output instead of stopping at
+  the first failure.
+* `--skip-unknown-types`: skip manifest case types that this Python validator
+  does not implement yet.
+
+Example:
+
+```bash
+python3 tests/helpers/validate_interop_assets.py /tmp/vouchsafe-interop-js \
+    --skip-unknown-types --tap
+```
+
+This is the intended cross-language workflow:
+
+1. Generate a corpus in Python and validate it in JavaScript.
+2. Generate a corpus in JavaScript and validate it with
+   `tests/helpers/validate_interop_assets.py`.
+3. Keep both implementations aligned by adding new manifest case types only when
+   the other language can either validate them or explicitly skip them.
+
+The automated Python test `tests/test_interop.py` covers the local half of this
+workflow by generating a Python corpus and validating it with the Python
+validator.
+
+---
+
 ## Learn More
 
 * [getvouchsafe.org](https://getvouchsafe.org): conceptual overview and use cases.
 * [Vouchsafe Specification](https://github.com/ionzero/vouchsafe): token format,
   URN rules, and trust-chain semantics.
+* ["Vouchsafe: A Zero-Infrastructure Capability Graph Model for Offline Identity and Trust"](https://arxiv.org/abs/2601.02254) - The formal model and security analysis behind Vouchsafe
 
 Vouchsafe is designed to be self-contained, zero-infrastructure, and
 human-scale: identity you can prove, trust you can carry.

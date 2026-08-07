@@ -14,10 +14,18 @@ from .crypto import load_private_key, load_public_key
 
 
 def _read_text(path: str) -> str:
+    """Read a UTF-8 text file into memory."""
     return Path(path).read_text(encoding="utf-8")
 
 
 def _write_text(target: str | None, data: str, *, permissions: int | None = None) -> None:
+    """Write UTF-8 text to stdout or a file, optionally with fixed permissions.
+
+    Args:
+        target: Output path, or `-`/None for stdout.
+        data: Text payload to write.
+        permissions: Optional file mode to apply when creating the file.
+    """
     text = data if data.endswith("\n") else data + "\n"
     if not target or target == "-":
         sys.stdout.write(text)
@@ -25,6 +33,8 @@ def _write_text(target: str | None, data: str, *, permissions: int | None = None
     if permissions is None:
         Path(target).write_text(text, encoding="utf-8")
         return
+    # Identity files contain private key material, so callers can request a
+    # restrictive mode before the file descriptor is exposed through Python IO.
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, permissions)
     try:
         os.fchmod(descriptor, permissions)
@@ -36,6 +46,17 @@ def _write_text(target: str | None, data: str, *, permissions: int | None = None
 
 
 def _read_json_object(path: str) -> dict:
+    """Read a JSON file and require its root value to be an object.
+
+    Args:
+        path: Path to the JSON file.
+
+    Returns:
+        Parsed JSON object.
+
+    Raises:
+        ValueError: If the JSON root is not an object.
+    """
     data = json.loads(_read_text(path))
     if not isinstance(data, dict):
         raise ValueError(f"JSON object required: {path}")
@@ -43,13 +64,34 @@ def _read_json_object(path: str) -> dict:
 
 
 def _read_token_file(path: str) -> tuple[str | None, list[str]]:
+    """Read a token file that may contain one or many token strings.
+
+    Args:
+        path: Path to the token file.
+
+    Returns:
+        Tuple of subject token and any additional supporting tokens.
+    """
     lines = [line.strip() for line in _read_text(path).splitlines()]
     lines = [line for line in lines if line and not line.startswith("#")]
+    # Single-line files may contain a space-delimited token bundle; multi-line
+    # files are treated as one token per line.
     tokens = lines[0].split() if len(lines) == 1 else lines
     return (tokens[0] if tokens else None, tokens[1:] if len(tokens) > 1 else [])
 
 
 def _collect_inline_claim(values: list[str] | None) -> dict:
+    """Parse repeated CLI `key=value` claim arguments into a dictionary.
+
+    Args:
+        values: Raw `key=value` strings from the CLI.
+
+    Returns:
+        Parsed claims dictionary.
+
+    Raises:
+        ValueError: If an entry is not in `key=value` form.
+    """
     claims: dict = {}
     for value in values or []:
         key, sep, raw = value.partition("=")
@@ -63,6 +105,7 @@ def _collect_inline_claim(values: list[str] | None) -> dict:
 
 
 def _read_pem_base64(path: str) -> str:
+    """Read a PEM file and return only its base64 body."""
     return "".join(
         line.strip()
         for line in _read_text(path).splitlines()
@@ -71,6 +114,7 @@ def _read_pem_base64(path: str) -> str:
 
 
 def _to_public_pem(base64_key: str) -> str:
+    """Convert a serialized public key into PEM text."""
     key = load_public_key(base64_key)
     return key.public_bytes(
         encoding=serialization.Encoding.PEM,
@@ -79,6 +123,7 @@ def _to_public_pem(base64_key: str) -> str:
 
 
 def _to_private_pem(base64_key: str) -> str:
+    """Convert a serialized private key into PEM text."""
     key = load_private_key(base64_key)
     return key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -88,6 +133,7 @@ def _to_private_pem(base64_key: str) -> str:
 
 
 def _normalize_purposes(value) -> list[str]:
+    """Normalize trusted-purpose input into a list of strings."""
     if isinstance(value, list):
         return [str(item) for item in value if item]
     if isinstance(value, str):
@@ -96,6 +142,15 @@ def _normalize_purposes(value) -> list[str]:
 
 
 def _load_trusted(file_path: str | None, inline_pairs: list[str] | None) -> dict[str, list[str]]:
+    """Load trusted issuers from file and inline CLI arguments.
+
+    Args:
+        file_path: Optional path to a trust configuration file.
+        inline_pairs: Optional repeated `issuer=purpose1,purpose2` values.
+
+    Returns:
+        Mapping of issuer URNs to allowed purposes.
+    """
     trusted: dict[str, list[str]] = {}
 
     def add(urn: str, purposes: list[str]) -> None:
@@ -113,6 +168,8 @@ def _load_trusted(file_path: str | None, inline_pairs: list[str] | None) -> dict
         except json.JSONDecodeError:
             parsed = None
         if isinstance(parsed, dict):
+            # JSON input is convenient for automation; plain text keeps the CLI
+            # easy to use by hand.
             for urn, purposes in parsed.items():
                 add(str(urn), _normalize_purposes(purposes))
         else:
@@ -133,6 +190,7 @@ def _load_trusted(file_path: str | None, inline_pairs: list[str] | None) -> dict
 
 
 def _get_by_path(obj, dotpath: str):
+    """Read a nested field from a decoded payload using dot notation."""
     current = obj
     for segment in [part for part in str(dotpath).split(".") if part]:
         key = int(segment) if segment.isdigit() else segment
@@ -150,6 +208,7 @@ def _get_by_path(obj, dotpath: str):
 
 
 def _flatten(obj, prefix: str = "") -> dict[str, object]:
+    """Flatten nested lists and dictionaries into dotted-key output."""
     out: dict[str, object] = {}
 
     def walk(value, current: str) -> None:
@@ -172,6 +231,17 @@ def _flatten(obj, prefix: str = "") -> dict[str, object]:
 
 
 def main_create_identity(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for identity creation.
+
+    Args:
+        argv: Optional argument vector without program name.
+
+    Returns:
+        Process exit code.
+
+    Raises:
+        ValueError: If the provided arguments are invalid.
+    """
     parser = argparse.ArgumentParser(prog="create_vouchsafe_id.py", description="Create a new Vouchsafe identity with associated keypair.")
     parser.add_argument("-l", "--label", required=True, help="Identity label")
     parser.add_argument("-s", "--separate", action="store_true", help="Output URN and PEM files separately")
@@ -226,6 +296,17 @@ def main_create_identity(argv: list[str] | None = None) -> int:
 
 
 def main_create_token(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for creating attestation, vouch, or revocation tokens.
+
+    Args:
+        argv: Optional argument vector without program name.
+
+    Returns:
+        Process exit code.
+
+    Raises:
+        ValueError: If the provided arguments are invalid.
+    """
     parser = argparse.ArgumentParser(prog="create_vouchsafe_token.py", description="Create a Vouchsafe token from an identity file and claims.")
     parser.add_argument("-i", "--identity", required=True, help="Path to identity JSON file")
     parser.add_argument("-f", "--claims", help="Path to claims JSON file")
@@ -255,6 +336,8 @@ def main_create_token(argv: list[str] | None = None) -> int:
             print("Warning: no purpose defined, which means all permissions granted", file=sys.stderr)
 
     now = time.time()
+    # The CLI fills in common JWT timing defaults so callers do not need to
+    # manage them for the standard attest/vouch workflows.
     claims.setdefault("iat", int(now))
     expires = 86400 if args.expires is None else int(args.expires)
     if expires < 0:
@@ -277,6 +360,17 @@ def main_create_token(argv: list[str] | None = None) -> int:
 
 
 def main_verify_token(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for token verification.
+
+    Args:
+        argv: Optional argument vector without program name.
+
+    Returns:
+        Process exit code.
+
+    Raises:
+        ValueError: If the provided arguments are invalid.
+    """
     parser = argparse.ArgumentParser(prog="verify_vouchsafe_token.py", description="Verify a Vouchsafe token.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress warnings and status output")
     parser.add_argument("-v", "--verbose", action="store_true", help="Give extra status output")
@@ -307,6 +401,8 @@ def main_verify_token(argv: list[str] | None = None) -> int:
     if args.extended:
         if not args.purpose:
             raise ValueError("Extended verification (-E) requires at least one -p <purpose>.")
+        # Extended mode upgrades simple signature validation into trust-chain
+        # evaluation using the remaining tokens as supporting evidence.
         trusted = _load_trusted(args.trusted, args.trusted_issuer)
         result = validate_trust_chain(list(dict.fromkeys([subject, *extras])), subject, trusted, args.purpose)
         valid = bool(result.get("valid"))
@@ -334,6 +430,8 @@ def main_verify_token(argv: list[str] | None = None) -> int:
     if args.output == "json":
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     elif args.output == "unix":
+        # Flatten nested JSON so shell scripts can consume verification output as
+        # environment-style key/value pairs.
         for key, value in _flatten(payload).items():
             rendered = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
             sys.stdout.write(f"{args.prefix}{key.replace('.', '_')}={rendered}\n")
@@ -343,6 +441,7 @@ def main_verify_token(argv: list[str] | None = None) -> int:
 
 
 def _run(main, argv: list[str] | None = None) -> int:
+    """Run a CLI main function and convert exceptions into exit codes."""
     try:
         return main(argv)
     except Exception as exc:
@@ -351,12 +450,15 @@ def _run(main, argv: list[str] | None = None) -> int:
 
 
 def create_identity_entrypoint() -> None:
+    """Console-script entrypoint for identity creation."""
     raise SystemExit(_run(main_create_identity))
 
 
 def create_token_entrypoint() -> None:
+    """Console-script entrypoint for token creation."""
     raise SystemExit(_run(main_create_token))
 
 
 def verify_token_entrypoint() -> None:
+    """Console-script entrypoint for token verification."""
     raise SystemExit(_run(main_verify_token))
