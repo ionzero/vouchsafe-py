@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 from .crypto import private_key_matches_public_key
-from .urn import create_vouchsafe_identity, create_vouchsafe_identity_from_keypair, verify_urn_matches_key
-from .version import VOUCHSAFE_SPEC_VERSION
-from .vouch import create_attestation, create_vouch_token, revoke_vouch_token, validate_vouch_token
+from .identity_file import (
+    VOUCHSAFE_IDENTITY_FILE_VERSION,
+    load_identity,
+    serialize_identity,
+)
+from .urn import create_vouchsafe_identity, create_vouchsafe_identity_from_keypair
+from .vouch import (
+    create_attestation,
+    create_vouch_token,
+    revoke_vouch_token,
+    validate_vouch_token,
+)
 
 
 def _normalize_purpose(value):
@@ -40,16 +49,23 @@ class Identity:
             or not init["keypair"].get("publicKey")
             or not init["keypair"].get("privateKey")
         ):
-            raise ValueError("Identity requires a valid {'urn', 'keypair': {'publicKey', 'privateKey'}}")
-        if not private_key_matches_public_key(init["keypair"]["publicKey"], init["keypair"]["privateKey"]):
+            raise ValueError(
+                "Identity requires a valid "
+                "{'urn', 'keypair': {'publicKey', 'privateKey'}}"
+            )
+        if not private_key_matches_public_key(
+            init["keypair"]["publicKey"], init["keypair"]["privateKey"]
+        ):
             raise ValueError("Identity private key does not match public key")
         # Store the original JSON-compatible structure so library consumers can
         # round-trip identities without extra serialization logic.
         self.urn = init["urn"]
         self.keypair = init["keypair"]
+        self.public_key_hash = init.get("publicKeyHash", self.urn.rsplit(".", 1)[-1])
+        self.version = init.get("version", VOUCHSAFE_IDENTITY_FILE_VERSION)
 
     @classmethod
-    def create(cls, label: str) -> "Identity":
+    def create(cls, label: str) -> Identity:
         """Create a new identity with a generated keypair.
 
         Args:
@@ -59,15 +75,19 @@ class Identity:
             A new `Identity` instance.
         """
         data = create_vouchsafe_identity(label)
-        return cls({"urn": data["urn"], "keypair": data["keypair"]})
+        return cls(data)
 
     @classmethod
-    def from_data(cls, init: dict, *, verify: bool = True) -> "Identity":
+    def from_data(
+        cls, init: dict, *, verify: bool = True, passphrase: str | None = None
+    ) -> Identity:
         """Build an identity from an existing data dictionary.
 
         Args:
             init: Identity dictionary with `urn` and `keypair` fields.
-            verify: When True, confirm the URN matches the public key.
+            verify: Retained for API compatibility. Identity-file validation is
+                always performed.
+            passphrase: Required for encrypted identity files.
 
         Returns:
             An `Identity` instance.
@@ -75,14 +95,11 @@ class Identity:
         Raises:
             ValueError: If the structure is invalid or URN verification fails.
         """
-        if not isinstance(init, dict) or not init.get("urn") or not isinstance(init.get("keypair"), dict):
-            raise ValueError("Identity.from_data requires {'urn', 'keypair'}")
-        if verify and not verify_urn_matches_key(init["urn"], init["keypair"]["publicKey"]):
-            raise ValueError("Identity URN does not match public key")
-        return cls(init)
+        del verify
+        return cls(load_identity(init, passphrase=passphrase))
 
     @classmethod
-    def from_keypair(cls, label: str, keypair: dict) -> "Identity":
+    def from_keypair(cls, label: str, keypair: dict) -> Identity:
         """Build an identity from an existing keypair.
 
         Args:
@@ -93,7 +110,7 @@ class Identity:
             An `Identity` instance.
         """
         data = create_vouchsafe_identity_from_keypair(label, keypair)
-        return cls({"urn": data["urn"], "keypair": data["keypair"]})
+        return cls(data)
 
     def attest(self, claims: dict | None = None) -> str:
         """Create an attestation token issued by this identity.
@@ -158,6 +175,10 @@ class Identity:
         return {
             "urn": self.urn,
             "keypair": self.keypair,
-            "publicKeyHash": self.urn.rsplit(".", 1)[1],
-            "version": VOUCHSAFE_SPEC_VERSION,
+            "publicKeyHash": self.public_key_hash,
+            "version": VOUCHSAFE_IDENTITY_FILE_VERSION,
         }
+
+    def to_identity_file(self, *, passphrase: str | None = None) -> dict:
+        """Serialize this identity as an encrypted or unencrypted identity file."""
+        return serialize_identity(self, passphrase=passphrase)

@@ -10,3 +10,4 @@ dist/
 .coverage
 htmlcov/
 graphify-out/
+ocd.conf

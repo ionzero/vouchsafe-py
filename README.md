@@ -83,13 +83,17 @@ The sender creates an attestation containing the webhook data:
 
 ```python
 import json
+import os
 from pathlib import Path
 
 from vouchsafe import Identity
 
 # Generate once with: create_vouchsafe_id.py --label alice -o alice.json
-# Store identity JSON securely.
-alice = Identity.from_data(json.loads(Path("alice.json").read_text()))
+# Store the identity JSON and its passphrase securely.
+alice = Identity.from_data(
+    json.loads(Path("alice.json").read_text()),
+    passphrase=os.environ["VOUCHSAFE_IDENTITY_PASSPHRASE"],
+)
 
 webhook_token = alice.attest({
     "purpose": "webhook:order_placed",
@@ -408,25 +412,33 @@ commands installed by the Node package.
 create_vouchsafe_id.py --label alice -o alice.json
 ```
 
-The resulting JSON contains the identity URN, base64-encoded Ed25519 keypair,
-public-key hash, and specification version. Use `--separate` to write a `.urn`,
-`.public.pem`, and `.private.pem` file instead.
+The resulting JSON contains the identity URN, public key, public-key hash, and
+specification version. Identity files are encrypted with a passphrase by
+default using PBKDF2-SHA-256 and AES-256-GCM. Provide the passphrase
+noninteractively with `--passphrase-file`, or set `VOUCHSAFE_ASKPASS` to an
+SSH_ASKPASS-compatible program. Use `--create-unencrypted-identity-file` only
+when an unencrypted private key is required; it is unsafe. `--separate` writes
+an unencrypted `.urn`, `.public.pem`, and `.private.pem` set instead.
 
 `--existing` reuses the keypair from an existing identity JSON file and derives a
 new identity document for the label you provide. The command refuses to
 overwrite the original identity file in place.
 
 ```text
-Usage: create_vouchsafe_id.py [-h] -l LABEL [-s] [-q] [-e EXISTING] [-o OUTPUT]
-                              [--public PUBLIC_FILE] [--private PRIVATE_FILE]
+Usage: create_vouchsafe_id.py [-h] [-l LABEL] [-s] [-q] [-e EXISTING] [-o OUTPUT]
+                               [--public PUBLIC_FILE] [--private PRIVATE_FILE]
+                               [--passphrase-file FILE] [--create-unencrypted-identity-file]
 
-  -l, --label LABEL        Identity label (required)
+  -l, --label LABEL        Identity label (required unless --existing is used)
   -s, --separate           Output URN and PEM files separately
   -q, --quiet              Suppress status output
   -e, --existing FILE      Load an existing identity JSON file
   -o, --output FILE        Output filename or prefix
   --public FILE            Existing public key PEM file
   --private FILE           Existing private key PEM file
+  --passphrase-file FILE   Read the identity passphrase from a file
+  --create-unencrypted-identity-file
+                            Create an unencrypted identity file (unsafe)
 ```
 
 ### `create_vouchsafe_token.py`
@@ -445,11 +457,13 @@ create_vouchsafe_token.py -i alice.json --revoke -t vouch.jwt -o revoke.jwt
 
 ```text
 Usage: create_vouchsafe_token.py [-h] -i IDENTITY [-f CLAIMS] [-c KEY=VALUE]
-                                 [-p PURPOSE] [-e EXPIRES] [-o OUTPUT]
-                                 [-t TOKEN_FILE] [-T TOKEN]
+                                  [-p PURPOSE] [-e EXPIRES] [-o OUTPUT]
+                                  [-t TOKEN_FILE] [-T TOKEN]
+                                  [--passphrase-file FILE]
                                  [--attest | --vouch | --revoke]
 
   -i, --identity FILE      Identity JSON file (required)
+  --passphrase-file FILE   Read the identity passphrase from a file
   -f, --claims FILE        Claims JSON object
   -c, --claim KEY=VALUE    Additional claim (repeatable; JSON values accepted)
   -p, --purpose PURPOSE    Purpose (repeatable; attest/vouch)
@@ -524,6 +538,8 @@ case, the first token is the subject and the rest are additional trust material.
 * `identity.verify(token)`: validate one Vouchsafe token.
 * `identity.to_dict()`: export JSON-ready identity data for storage, including
   `urn`, `keypair`, `publicKeyHash`, and `version`.
+* `identity.to_identity_file(passphrase=None)`: export a `1.4.0` identity file;
+  a non-empty passphrase encrypts the private key.
 
 ---
 
@@ -538,6 +554,9 @@ Use these building blocks when the `Identity` facade is not the right fit.
   from an existing base64-encoded Ed25519 keypair.
 * `verify_urn_matches_key(urn, public_key)`: return whether the URN matches the
   public key.
+* `load_identity(data, passphrase=None)`: validate and decrypt an identity file.
+* `serialize_identity(identity, passphrase=None)`: write a validated `1.4.0`
+  identity file.
 
 ### JWT helpers
 

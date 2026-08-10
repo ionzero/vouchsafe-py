@@ -20,6 +20,8 @@ from vouchsafe import (
     verify_trust_chain,
     verify_urn_matches_key,
     verify_vouch_token,
+    load_identity,
+    serialize_identity,
 )
 
 
@@ -36,7 +38,9 @@ def test_identity_create_from_keypair_and_round_trip():
 
     raw = create_vouchsafe_identity_from_keypair("alice", identity.keypair)
     assert raw["urn"] == identity.urn
-    assert identity.to_dict() == raw
+    assert {
+        key: value for key, value in identity.to_dict().items() if key != "version"
+    } == {key: value for key, value in raw.items() if key != "version"}
 
 
 def test_identity_rejects_mismatched_keypair():
@@ -48,11 +52,48 @@ def test_identity_rejects_mismatched_keypair():
     }
 
     with pytest.raises(ValueError, match="does not match"):
-        Identity.from_data({"urn": first.urn, "keypair": mismatched_keypair})
+        Identity.from_data({**first.to_dict(), "keypair": mismatched_keypair})
     with pytest.raises(ValueError, match="does not match"):
         Identity({"urn": first.urn, "keypair": mismatched_keypair})
     with pytest.raises(ValueError, match="does not match"):
         create_vouchsafe_identity_from_keypair("first", mismatched_keypair)
+
+
+def test_encrypted_identity_file_round_trip_and_rejects_wrong_passphrase():
+    identity = Identity.create("encrypted-file")
+    identity_file = serialize_identity(identity, passphrase="p@ssphrase")
+
+    assert identity_file["version"] == "1.4.0"
+    assert "encryptedPrivateKey" in identity_file["keypair"]
+    assert "privateKey" not in identity_file["keypair"]
+    with pytest.raises(ValueError, match="passphrase is required"):
+        load_identity(identity_file)
+    with pytest.raises(ValueError, match="Unable to decrypt"):
+        load_identity(identity_file, passphrase="incorrect")
+
+    hydrated = Identity.from_data(identity_file, passphrase="p@ssphrase")
+    assert hydrated.to_dict() == identity.to_dict()
+    assert hydrated.attest({"purpose": "encrypted-identity"})
+
+
+def test_encrypted_identity_file_rejects_tampering_and_incomplete_versions():
+    identity_file = Identity.create("tampered-file").to_identity_file(
+        passphrase="p@ssphrase"
+    )
+    encrypted = identity_file["keypair"]["encryptedPrivateKey"]
+    replacement = "A" if encrypted[0] != "A" else "B"
+    tampered = {
+        **identity_file,
+        "keypair": {
+            **identity_file["keypair"],
+            "encryptedPrivateKey": replacement + encrypted[1:],
+        },
+    }
+
+    with pytest.raises(ValueError):
+        load_identity(tampered, passphrase="p@ssphrase")
+    with pytest.raises(ValueError, match="Unsupported or incomplete"):
+        load_identity({**identity_file, "version": "1.3.0"}, passphrase="p@ssphrase")
 
 
 def test_jwt_create_verify_and_app_claims():
@@ -76,7 +117,9 @@ def test_jwt_create_verify_and_app_claims():
 
 def test_attestation_validation_and_identity_facade():
     identity = Identity.create("attestor")
-    token = identity.attest({"purpose": ["msg-signing", "email-confirmation"], "email": "u@example.com"})
+    token = identity.attest(
+        {"purpose": ["msg-signing", "email-confirmation"], "email": "u@example.com"}
+    )
 
     decoded = validate_vouch_token(token)
     assert decoded["kind"] == "vch:attest"
@@ -111,15 +154,29 @@ def test_trust_chain_rejects_issuer_jti_collision():
     root = Identity.create("root")
     purpose = "msg-signing"
     reused_jti = "11111111-1111-1111-1111-111111111111"
-    vouched_token = leaf.attest({"jti": reused_jti, "purpose": purpose, "role": "reader"})
-    colliding_token = leaf.attest({"jti": reused_jti, "purpose": purpose, "role": "admin"})
+    vouched_token = leaf.attest(
+        {"jti": reused_jti, "purpose": purpose, "role": "reader"}
+    )
+    colliding_token = leaf.attest(
+        {"jti": reused_jti, "purpose": purpose, "role": "admin"}
+    )
     root_vouch = root.vouch(vouched_token, {"purpose": purpose})
     trusted = {root.urn: [purpose]}
 
     with pytest.raises(TrustChainValidationError, match="same issuer and jti"):
-        validate_trust_chain([vouched_token, colliding_token, root_vouch], colliding_token, trusted, [purpose])
+        validate_trust_chain(
+            [vouched_token, colliding_token, root_vouch],
+            colliding_token,
+            trusted,
+            [purpose],
+        )
     with pytest.raises(TrustChainValidationError, match="same issuer and jti"):
-        validate_trust_chain([colliding_token, vouched_token, root_vouch], colliding_token, trusted, [purpose])
+        validate_trust_chain(
+            [colliding_token, vouched_token, root_vouch],
+            colliding_token,
+            trusted,
+            [purpose],
+        )
 
 
 def test_trust_chain_ignores_invalid_ancillary_token_and_reports_it():
@@ -173,7 +230,9 @@ def test_trust_chain_deduplicates_identical_tokens():
     purpose = "msg-signing"
     token = root.attest({"purpose": purpose})
 
-    result = validate_trust_chain([token, token], token, {root.urn: [purpose]}, [purpose])
+    result = validate_trust_chain(
+        [token, token], token, {root.urn: [purpose]}, [purpose]
+    )
 
     assert result["valid"] is True
     assert result["validation_errors"] == []
@@ -182,7 +241,9 @@ def test_trust_chain_deduplicates_identical_tokens():
 def test_omitted_purpose_is_unconstrained_for_trusted_root():
     root = Identity.create("root")
     token = root.attest({})
-    result = validate_trust_chain([token], token, {root.urn: ["msg-signing"]}, ["msg-signing"])
+    result = validate_trust_chain(
+        [token], token, {root.urn: ["msg-signing"]}, ["msg-signing"]
+    )
     assert result["valid"] is True
     assert result["effectivePurposes"] == ["msg-signing"]
 
@@ -198,8 +259,15 @@ def test_purpose_attenuation_prevents_expansion():
     tokens = [attest, v1, v2]
     trusted = {r.urn: ["file-storage", "msg-signing"]}
 
-    assert validate_trust_chain(tokens, attest, trusted, ["msg-signing"])["valid"] is True
-    assert validate_trust_chain(tokens, attest, trusted, ["file-storage", "msg-signing"])["valid"] is False
+    assert (
+        validate_trust_chain(tokens, attest, trusted, ["msg-signing"])["valid"] is True
+    )
+    assert (
+        validate_trust_chain(tokens, attest, trusted, ["file-storage", "msg-signing"])[
+            "valid"
+        ]
+        is False
+    )
 
 
 def test_revocation_invalidates_chain():
@@ -210,10 +278,17 @@ def test_revocation_invalidates_chain():
     root_vouch = root.vouch(leaf_token, {"purpose": purpose})
     trusted = {root.urn: [purpose]}
 
-    assert validate_trust_chain([leaf_token, root_vouch], leaf_token, trusted, [purpose])["valid"] is True
+    assert (
+        validate_trust_chain([leaf_token, root_vouch], leaf_token, trusted, [purpose])[
+            "valid"
+        ]
+        is True
+    )
 
     revoke = root.revoke(root_vouch)
-    result = validate_trust_chain([leaf_token, root_vouch, revoke], leaf_token, trusted, [purpose])
+    result = validate_trust_chain(
+        [leaf_token, root_vouch, revoke], leaf_token, trusted, [purpose]
+    )
     assert result["valid"] is False
     assert result["validation_errors"] == []
 
@@ -228,9 +303,17 @@ def test_burn_invalidates_identity_in_evaluation_set():
     v2 = r.vouch(v1, {"purpose": purpose})
     trusted = {r.urn: [purpose]}
 
-    assert validate_trust_chain([attest, v1, v2], attest, trusted, [purpose])["valid"] is True
+    assert (
+        validate_trust_chain([attest, v1, v2], attest, trusted, [purpose])["valid"]
+        is True
+    )
     burn = create_burn_token(b.urn, b.keypair)
-    assert validate_trust_chain([burn, attest, v1, v2], attest, trusted, [purpose])["valid"] is False
+    assert (
+        validate_trust_chain([burn, attest, v1, v2], attest, trusted, [purpose])[
+            "valid"
+        ]
+        is False
+    )
 
 
 def test_rejects_external_jwt_subject_for_vouch():
