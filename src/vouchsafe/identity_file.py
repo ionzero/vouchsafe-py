@@ -1,11 +1,11 @@
-"""Read and write Vouchsafe 1.4 encrypted identity files."""
+"""Read and write Vouchsafe 2.1.0 encrypted identity files."""
 
 from __future__ import annotations
 
 import base64
 import os
-import re
 import struct
+import warnings
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -17,15 +17,12 @@ from .crypto import private_key_matches_public_key, raw_public_key_bytes, sha256
 from .urn import verify_urn_matches_key
 from .utils import base32_encode, to_base64
 
-VOUCHSAFE_IDENTITY_FILE_VERSION = "1.4.0"
+VOUCHSAFE_IDENTITY_FILE_VERSION = "2.1.0"
 
 _PBKDF2_ITERATIONS = 600_000
 _MAX_PBKDF2_ITERATIONS = 5_000_000
 _MAX_FIELD_LENGTH = 1024 * 1024
 _MAX_BLOB_LENGTH = 4 * _MAX_FIELD_LENGTH + 16
-_SUPPORTED_VERSION = re.compile(r"^1\.4\.\d+$")
-
-
 def _decode_base64(value: object, field: str) -> bytes:
     if not isinstance(value, str):
         raise ValueError(f"Invalid Base64 {field}")
@@ -159,12 +156,14 @@ def _parse_identity_file(
         raise ValueError("Identity file must contain exactly one private-key field")
     public_key_hash = data.get("publicKeyHash")
     version = data.get("version")
-    if (
-        not isinstance(public_key_hash, str)
-        or not isinstance(version, str)
-        or not _SUPPORTED_VERSION.fullmatch(version)
-    ):
-        raise ValueError("Unsupported or incomplete identity file version")
+    if not isinstance(public_key_hash, str):
+        raise ValueError("Identity file is missing publicKeyHash")
+    if version != VOUCHSAFE_IDENTITY_FILE_VERSION:
+        warnings.warn(
+            f"Unknown Vouchsafe identity file version: {version!r}",
+            UserWarning,
+            stacklevel=2,
+        )
     return urn, public_key, private_key, encrypted_private_key, public_key_hash
 
 
@@ -221,7 +220,7 @@ def load_identity(data: object, *, passphrase: str | None = None) -> dict[str, A
 def serialize_identity(
     identity: object, *, passphrase: str | None = None
 ) -> dict[str, Any]:
-    """Serialize an identity as a Vouchsafe 1.4 identity file.
+    """Serialize an identity as a Vouchsafe 2.1.0 identity file.
 
     A non-empty passphrase encrypts the PKCS#8 private-key DER using the
     required PBKDF2-SHA-256 and AES-256-GCM algorithms.

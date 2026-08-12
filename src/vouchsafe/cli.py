@@ -372,8 +372,10 @@ def main_create_identity(argv: list[str] | None = None) -> int:
             passphrase = _get_passphrase(
                 args.passphrase_file, "Enter passphrase for existing identity: "
             )
+        elif args.passphrase_file:
+            passphrase = _get_passphrase(args.passphrase_file, "")
         identity = load_identity(existing, passphrase=passphrase)
-        encrypt = source_is_encrypted and not args.create_unencrypted_identity_file
+        encrypt = bool(passphrase) and not args.create_unencrypted_identity_file
     else:
         identity = create_vouchsafe_identity(label)
         passphrase = _get_new_identity_passphrase(args)
@@ -529,7 +531,7 @@ def main_create_token(argv: list[str] | None = None) -> int:
             else identity.revoke(subject, claims)
         )
 
-    _write_text(args.output, token)
+    _write_text(args.output, token, permissions=0o600)
     if args.output and args.output != "-" and args.verbose and not args.quiet:
         print(f"Saved token to: {args.output}", file=sys.stderr)
     return 0

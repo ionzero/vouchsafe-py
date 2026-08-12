@@ -63,7 +63,7 @@ def test_encrypted_identity_file_round_trip_and_rejects_wrong_passphrase():
     identity = Identity.create("encrypted-file")
     identity_file = serialize_identity(identity, passphrase="p@ssphrase")
 
-    assert identity_file["version"] == "1.4.0"
+    assert identity_file["version"] == "2.1.0"
     assert "encryptedPrivateKey" in identity_file["keypair"]
     assert "privateKey" not in identity_file["keypair"]
     with pytest.raises(ValueError, match="passphrase is required"):
@@ -76,7 +76,7 @@ def test_encrypted_identity_file_round_trip_and_rejects_wrong_passphrase():
     assert hydrated.attest({"purpose": "encrypted-identity"})
 
 
-def test_encrypted_identity_file_rejects_tampering_and_incomplete_versions():
+def test_encrypted_identity_file_rejects_tampering_and_warns_on_unknown_versions():
     identity_file = Identity.create("tampered-file").to_identity_file(
         passphrase="p@ssphrase"
     )
@@ -92,8 +92,11 @@ def test_encrypted_identity_file_rejects_tampering_and_incomplete_versions():
 
     with pytest.raises(ValueError):
         load_identity(tampered, passphrase="p@ssphrase")
-    with pytest.raises(ValueError, match="Unsupported or incomplete"):
-        load_identity({**identity_file, "version": "1.3.0"}, passphrase="p@ssphrase")
+    with pytest.warns(UserWarning, match="Unknown Vouchsafe identity file version"):
+        loaded = load_identity(
+            {**identity_file, "version": "1.3.0"}, passphrase="p@ssphrase"
+        )
+    assert loaded["urn"] == identity_file["urn"]
 
 
 def test_jwt_create_verify_and_app_claims():

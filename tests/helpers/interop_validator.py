@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from vouchsafe import (
     Identity,
+    VOUCHSAFE_SPEC_VERSION,
     validate_trust_chain,
     validate_vouch_token,
     verify_urn_matches_key,
     verify_vouch_token,
 )
+try:
+    from helpers.interop_corpus import INTEROP_SCHEMA_VERSION
+except ModuleNotFoundError:
+    from interop_corpus import INTEROP_SCHEMA_VERSION
 
 
 def _read_json(path: Path) -> dict:
@@ -29,7 +35,54 @@ def _read_bundle(path: Path) -> list[str]:
 
 
 def _resolve_asset(root_dir: Path, relative_path: str) -> Path:
-    return root_dir / relative_path
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError("Interop asset path must be a non-empty relative path")
+    if Path(relative_path).is_absolute():
+        raise ValueError(f"Interop asset path escapes corpus directory: {relative_path}")
+    resolved = (root_dir / relative_path).resolve()
+    if root_dir not in resolved.parents:
+        raise ValueError(f"Interop asset path escapes corpus directory: {relative_path}")
+    if not resolved.exists():
+        raise ValueError(f"Interop asset does not exist: {relative_path}")
+    return resolved
+
+
+def _validate_manifest(manifest: object) -> dict:
+    if not isinstance(manifest, dict):
+        raise ValueError("Interop manifest must be a JSON object")
+    if manifest.get("schema_version") != INTEROP_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported interoperability schema version: {manifest.get('schema_version')}"
+        )
+    if manifest.get("spec_version") != VOUCHSAFE_SPEC_VERSION:
+        raise ValueError(
+            f"Unsupported Vouchsafe specification version: {manifest.get('spec_version')}"
+        )
+    expires_at = manifest.get("expires_at")
+    if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
+        raise ValueError("Interop manifest must include a numeric expires_at")
+    if expires_at <= time.time():
+        raise ValueError("Interop manifest has expired")
+    test_cases = manifest.get("test_cases")
+    if not isinstance(test_cases, list):
+        raise ValueError("Interop manifest test_cases must be an array")
+    names: set[str] = set()
+    for test_case in test_cases:
+        if not isinstance(test_case, dict):
+            raise ValueError("Interop test case must be an object")
+        name = test_case.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Interop test case must include a name")
+        if name in names:
+            raise ValueError(f"Duplicate interoperability test case name: {name}")
+        names.add(name)
+        if not isinstance(test_case.get("type"), str) or not test_case["type"]:
+            raise ValueError(f"Interop test case {name} must include a type")
+        if not isinstance(test_case.get("assets"), dict):
+            raise ValueError(f"Interop test case {name} must include assets")
+        if "expected" in test_case and not isinstance(test_case["expected"], dict):
+            raise ValueError(f"Interop test case {name} has an invalid expected value")
+    return manifest
 
 
 def _run_identity_roundtrip(root_dir: Path, test_case: dict) -> None:
@@ -59,6 +112,17 @@ def _run_encrypted_identity_roundtrip(root_dir: Path, test_case: dict) -> None:
         )["iss"]
         == hydrated.urn
     )
+
+
+def _run_identity_reject(root_dir: Path, test_case: dict) -> None:
+    identity_data = _read_json(
+        _resolve_asset(root_dir, test_case["assets"]["identity"])
+    )
+    try:
+        Identity.from_data(identity_data, passphrase=test_case["expected"].get("passphrase"))
+    except Exception:
+        return
+    raise AssertionError("Expected identity hydration to reject the identity")
 
 
 def _run_token_validate(root_dir: Path, test_case: dict) -> None:
@@ -102,7 +166,7 @@ def _run_token_reject(root_dir: Path, test_case: dict) -> None:
     token = _read_token(_resolve_asset(root_dir, test_case["assets"]["token"]))
     try:
         validate_vouch_token(token)
-    except ValueError:
+    except Exception:
         return
     raise AssertionError("Expected validate_vouch_token to reject the token")
 
@@ -121,6 +185,18 @@ def _run_vouch_reject(root_dir: Path, test_case: dict) -> None:
     raise AssertionError("Expected vouch creation to reject the subject token")
 
 
+def _run_vouch_verify_reject(root_dir: Path, test_case: dict) -> None:
+    token = _read_token(_resolve_asset(root_dir, test_case["assets"]["token"]))
+    subject_token = _read_token(
+        _resolve_asset(root_dir, test_case["assets"]["subject_token"])
+    )
+    try:
+        verify_vouch_token(token, subject_token)
+    except Exception:
+        return
+    raise AssertionError("Expected vouch verification to reject the linkage")
+
+
 def validate_interop_assets(
     root_dir: str | Path,
     *,
@@ -128,7 +204,7 @@ def validate_interop_assets(
     continue_on_failure: bool = False,
 ) -> dict:
     root = Path(root_dir).resolve()
-    manifest = _read_json(root / "manifest.json")
+    manifest = _validate_manifest(_read_json(root / "manifest.json"))
     results: list[dict[str, str]] = []
 
     for test_case in manifest.get("test_cases", []):
@@ -138,6 +214,8 @@ def validate_interop_assets(
                 _run_identity_roundtrip(root, test_case)
             elif case_type == "identity_encrypted_roundtrip":
                 _run_encrypted_identity_roundtrip(root, test_case)
+            elif case_type == "identity_reject":
+                _run_identity_reject(root, test_case)
             elif case_type == "token_validate":
                 _run_token_validate(root, test_case)
             elif case_type == "vouch_validate":
@@ -150,6 +228,8 @@ def validate_interop_assets(
                 _run_token_reject(root, test_case)
             elif case_type == "vouch_reject":
                 _run_vouch_reject(root, test_case)
+            elif case_type == "vouch_verify_reject":
+                _run_vouch_verify_reject(root, test_case)
             elif skip_unknown_types:
                 results.append(
                     {"name": test_case["name"], "type": case_type, "status": "skipped"}

@@ -4,7 +4,7 @@ import stat
 
 import pytest
 
-from vouchsafe import Identity
+from vouchsafe import Identity, decode_jwt
 from vouchsafe.cli import (
     _load_trusted,
     main_create_identity,
@@ -159,3 +159,80 @@ def test_load_trusted_accepts_colons_in_inline_purpose():
     trusted = _load_trusted(None, [f"{identity.urn}=webhook:order_placed"])
 
     assert trusted == {identity.urn: ["webhook:order_placed"]}
+
+
+def test_create_token_cli_protects_token_output_and_revoke_has_no_exp(tmp_path):
+    identity_path = tmp_path / "issuer.json"
+    vouch_path = tmp_path / "vouch.jwt"
+    revoke_path = tmp_path / "revoke.jwt"
+    issuer = Identity.create("issuer")
+    subject = Identity.create("subject").attest({"purpose": "msg-signing"})
+    vouch_path.write_text(
+        issuer.vouch(subject, {"purpose": "msg-signing"}), encoding="utf-8"
+    )
+    identity_path.write_text(json.dumps(issuer.to_dict()), encoding="utf-8")
+
+    assert (
+        main_create_token(
+            [
+                "-i",
+                str(identity_path),
+                "--revoke",
+                "-t",
+                str(vouch_path),
+                "-o",
+                str(revoke_path),
+                "-q",
+            ]
+        )
+        == 0
+    )
+    assert "exp" not in decode_jwt(revoke_path.read_text().strip())
+    assert stat.S_IMODE(revoke_path.stat().st_mode) == 0o600
+
+
+def test_existing_identity_is_encrypted_when_a_passphrase_is_supplied(tmp_path):
+    source_path = tmp_path / "source.json"
+    output_path = tmp_path / "output.json"
+    passphrase_path = tmp_path / "passphrase"
+    passphrase_path.write_text("correct horse battery staple\n", encoding="utf-8")
+    assert (
+        main_create_identity(
+            [
+                "-l",
+                "source",
+                "-o",
+                str(source_path),
+                "--create-unencrypted-identity-file",
+                "-q",
+            ]
+        )
+        == 0
+    )
+
+    assert (
+        main_create_identity(
+            [
+                "-e",
+                str(source_path),
+                "-o",
+                str(output_path),
+                "--passphrase-file",
+                str(passphrase_path),
+                "-q",
+            ]
+        )
+        == 0
+    )
+    output = json.loads(output_path.read_text(encoding="utf-8"))
+    assert "encryptedPrivateKey" in output["keypair"]
+    assert "privateKey" not in output["keypair"]
+
+
+def test_verify_cli_prints_requested_nested_and_missing_fields(capsys):
+    identity = Identity.create("field-output")
+    token = identity.attest({"metadata": {"region": "eu"}})
+    assert (
+        main_verify_token(["-T", token, "-f", "metadata.region", "-f", "missing"]) == 0
+    )
+    assert capsys.readouterr().out == "eu\n\n"
