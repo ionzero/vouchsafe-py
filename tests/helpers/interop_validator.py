@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from pathlib import Path
 
 from vouchsafe import (
@@ -51,12 +52,18 @@ def _validate_manifest(manifest: object) -> dict:
     if not isinstance(manifest, dict):
         raise ValueError("Interop manifest must be a JSON object")
     if manifest.get("schema_version") != INTEROP_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported interoperability schema version: {manifest.get('schema_version')}"
+        warnings.warn(
+            "Unknown interoperability schema version: "
+            f"{manifest.get('schema_version')!r}; attempting validation",
+            UserWarning,
+            stacklevel=2,
         )
     if manifest.get("spec_version") != VOUCHSAFE_SPEC_VERSION:
-        raise ValueError(
-            f"Unsupported Vouchsafe specification version: {manifest.get('spec_version')}"
+        warnings.warn(
+            "Unknown Vouchsafe specification version: "
+            f"{manifest.get('spec_version')!r}; attempting validation",
+            UserWarning,
+            stacklevel=2,
         )
     expires_at = manifest.get("expires_at")
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):

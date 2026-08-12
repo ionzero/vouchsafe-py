@@ -4,6 +4,8 @@ import json
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from helpers.interop_corpus import write_interop_corpus
 from helpers.interop_validator import validate_interop_assets
 
@@ -48,7 +50,7 @@ def test_python_corpus_includes_js_protocol_boundary_cases() -> None:
     assert required_cases <= case_names
 
 
-def test_interop_validator_rejects_invalid_manifests_before_asset_reads() -> None:
+def test_interop_validator_rejects_expired_manifests_before_asset_reads() -> None:
     root_dir = Path(tempfile.mkdtemp(prefix="vouchsafe-py-interop-"))
     manifest = write_interop_corpus(root_dir, producer="py")["manifest"]
 
@@ -62,15 +64,35 @@ def test_interop_validator_rejects_invalid_manifests_before_asset_reads() -> Non
     else:
         raise AssertionError("Expected expired manifest to be rejected")
 
+
+
+def test_interop_validator_warns_for_unfamiliar_versions() -> None:
+    root_dir = Path(tempfile.mkdtemp(prefix="vouchsafe-py-interop-"))
+    manifest = write_interop_corpus(root_dir, producer="py")["manifest"]
     (root_dir / "manifest.json").write_text(
-        json.dumps({**manifest, "schema_version": 999}), encoding="utf-8"
+        json.dumps({**manifest, "schema_version": 999, "spec_version": "999.0.0"}),
+        encoding="utf-8",
     )
-    try:
+
+    with pytest.warns(UserWarning) as warnings:
+        result = validate_interop_assets(root_dir)
+    assert result["failed"] == 0
+    messages = [str(warning.message) for warning in warnings]
+    assert any("Unknown interoperability schema version" in message for message in messages)
+    assert any("Unknown Vouchsafe specification version" in message for message in messages)
+
+
+def test_interop_validator_rejects_unknown_test_types() -> None:
+    root_dir = Path(tempfile.mkdtemp(prefix="vouchsafe-py-interop-"))
+    manifest = write_interop_corpus(root_dir, producer="py")["manifest"]
+    test_cases = json.loads(json.dumps(manifest["test_cases"]))
+    test_cases[0]["type"] = "unknown_test_type"
+    (root_dir / "manifest.json").write_text(
+        json.dumps({**manifest, "test_cases": test_cases}), encoding="utf-8"
+    )
+
+    with pytest.raises(AssertionError, match="Unknown interoperability test type"):
         validate_interop_assets(root_dir)
-    except ValueError as exc:
-        assert "Unsupported interoperability schema version" in str(exc)
-    else:
-        raise AssertionError("Expected incompatible manifest to be rejected")
 
 
 def test_interop_validator_rejects_asset_paths_outside_corpus() -> None:
